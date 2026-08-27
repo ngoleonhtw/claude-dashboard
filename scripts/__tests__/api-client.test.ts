@@ -32,6 +32,15 @@ vi.mock('../version.js', () => ({
   VERSION: '1.0.0-test',
 }));
 
+// This suite specifies behavior WITHOUT claude-swap installed; it runs against
+// the real homedir, so pin the cswap fallback off rather than inherit whatever
+// cswap state the contributor's machine happens to have.
+// Cswap-present behavior is covered by api-client-cswap.test.ts.
+vi.mock('../utils/cswap.js', () => ({
+  getActiveCswapAccount: vi.fn().mockResolvedValue(null),
+  getCswapUsageFallback: vi.fn().mockResolvedValue(null),
+}));
+
 describe('api-client', () => {
   const TEST_CACHE_DIR = path.join(os.tmpdir(), 'claude-dashboard-test-cache');
 

@@ -19,6 +19,10 @@ var DEFAULT_CLAUDE_JSON_PATH = join(homedir(), ".claude.json");
 function getClaudeConfigDir() {
   return process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR;
 }
+function getClaudeJsonPath() {
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  return configDir ? join(configDir, ".claude.json") : DEFAULT_CLAUDE_JSON_PATH;
+}
 
 // scripts/utils/credentials.ts
 var KEYCHAIN_CACHE_TTL_MS = 1e4;
@@ -87,15 +91,11 @@ async function getCredentialsFromFile() {
   }
 }
 
-// scripts/utils/hash.ts
-import { createHash } from "crypto";
-var HASH_LENGTH = 16;
-function hashToken(token) {
-  return createHash("sha256").update(token).digest("hex").substring(0, HASH_LENGTH);
-}
-
-// scripts/version.ts
-var VERSION = "1.32.0";
+// scripts/utils/cswap.ts
+import { readFile as readFile2 } from "fs/promises";
+import { existsSync } from "fs";
+import { join as join3 } from "path";
+import { homedir as homedir2 } from "os";
 
 // scripts/utils/debug.ts
 var DEBUG = process.env.DEBUG === "claude-dashboard" || process.env.DEBUG === "1" || process.env.DEBUG === "true";
@@ -111,8 +111,105 @@ function debugLog(context, message, error) {
   }
 }
 
+// scripts/utils/cswap.ts
+async function getCswapDataDir() {
+  const xdgBase = process.env.XDG_DATA_HOME || join3(homedir2(), ".local", "share");
+  const candidates = [join3(xdgBase, "claude-swap"), join3(homedir2(), ".claude-swap-backup")];
+  for (const dir of candidates) {
+    if (existsSync(join3(dir, "sequence.json")))
+      return dir;
+  }
+  return null;
+}
+async function readJson(path5) {
+  try {
+    return JSON.parse(await readFile2(path5, "utf-8"));
+  } catch (err) {
+    debugLog("cswap", `failed to read ${path5}`, err);
+    return null;
+  }
+}
+async function readSequence(dir) {
+  return readJson(join3(dir, "sequence.json"));
+}
+async function getLiveAccountEmail() {
+  const claudeJson = await readJson(
+    getClaudeJsonPath()
+  );
+  const email = claudeJson?.oauthAccount?.emailAddress;
+  return typeof email === "string" && email.length > 0 ? email : null;
+}
+function toAccount(slot, entry) {
+  return {
+    slot,
+    email: entry.email ?? "",
+    alias: entry.alias || null,
+    organizationName: entry.organizationName || null
+  };
+}
+async function getActiveCswapAccount() {
+  const dir = await getCswapDataDir();
+  if (!dir)
+    return null;
+  const sequence = await readSequence(dir);
+  if (!sequence?.accounts)
+    return null;
+  const liveEmail = await getLiveAccountEmail();
+  if (liveEmail) {
+    for (const [slot, entry2] of Object.entries(sequence.accounts)) {
+      if (entry2.email === liveEmail)
+        return toAccount(Number(slot), entry2);
+    }
+    return { slot: null, email: liveEmail, alias: null, organizationName: null };
+  }
+  const active = sequence.activeAccountNumber;
+  const entry = active !== void 0 ? sequence.accounts[String(active)] : void 0;
+  if (active === void 0 || !entry)
+    return null;
+  return toAccount(active, entry);
+}
+var USAGE_SCHEMA_VERSION = 2;
+function toWindow(w) {
+  if (!w || typeof w.pct !== "number")
+    return null;
+  return { utilization: w.pct, resets_at: null };
+}
+async function getCswapUsageFallback(email) {
+  const dir = await getCswapDataDir();
+  if (!dir)
+    return null;
+  const store = await readJson(join3(dir, "cache", "usage.json"));
+  if (store?.schemaVersion !== USAGE_SCHEMA_VERSION || !store.accounts)
+    return null;
+  const account = Object.values(store.accounts).find((a) => a.email === email);
+  const lastGood = account?.lastGood;
+  if (!lastGood || typeof account.fetchedAt !== "number")
+    return null;
+  const scoped = Array.isArray(lastGood.scoped) ? lastGood.scoped : [];
+  const scopedWindow = (name) => toWindow(scoped.find((s) => s.name === name));
+  return {
+    limits: {
+      five_hour: toWindow(lastGood.five_hour),
+      seven_day: toWindow(lastGood.seven_day),
+      seven_day_sonnet: scopedWindow("Sonnet"),
+      seven_day_fable: scopedWindow("Fable")
+    },
+    fetchedAtMs: account.fetchedAt * 1e3
+  };
+}
+
+// scripts/utils/hash.ts
+import { createHash } from "crypto";
+var HASH_LENGTH = 16;
+function hashToken(token) {
+  return createHash("sha256").update(token).digest("hex").substring(0, HASH_LENGTH);
+}
+
+// scripts/version.ts
+var VERSION = "1.32.0";
+
 // scripts/utils/file-cache.ts
-import { readFile as readFile2, writeFile, mkdir, readdir, stat as stat2, unlink } from "fs/promises";
+import { readFile as readFile3, writeFile, mkdir, readdir, stat as stat2, unlink } from "fs/promises";
 import os from "os";
 import path from "path";
 var FILE_CACHE_DIR = path.join(os.homedir(), ".cache", "claude-dashboard");
@@ -133,7 +230,7 @@ function fileCachePath(name) {
 }
 async function loadFileCache(cacheFile, ttlSeconds) {
   try {
-    const raw = await readFile2(cacheFile, "utf-8");
+    const raw = await readFile3(cacheFile, "utf-8");
     const entry = JSON.parse(raw);
     if (typeof entry.timestamp !== "number")
       return null;
@@ -206,6 +303,21 @@ function isCacheValid(tokenHash, ttlSeconds) {
   const effectiveTtl = cache.isError ? NEGATIVE_CACHE_SECONDS : ttlSeconds;
   return ageSeconds < effectiveTtl;
 }
+async function loadCswapLastGood() {
+  try {
+    const account = await getActiveCswapAccount();
+    if (!account)
+      return null;
+    const fallback = await getCswapUsageFallback(account.email);
+    if (!fallback)
+      return null;
+    debugLog("api", `Using cswap last-good for ${account.email}`);
+    return fallback.limits;
+  } catch (err) {
+    debugLog("api", "cswap fallback failed", err);
+    return null;
+  }
+}
 async function fetchUsageLimits(ttlSeconds = 300) {
   const token = await getCredentials();
   if (!token) {
@@ -217,7 +329,7 @@ async function fetchUsageLimits(ttlSeconds = 300) {
       if (fileCache)
         return fileCache;
     }
-    return null;
+    return loadCswapLastGood();
   }
   const tokenHash = hashToken(token);
   lastTokenHash = tokenHash;
@@ -258,7 +370,7 @@ async function fetchUsageLimits(ttlSeconds = 300) {
     const staleFile = await loadFileCache2(tokenHash, STALE_FALLBACK_SECONDS);
     if (staleFile)
       return staleFile;
-    return null;
+    return loadCswapLastGood();
   } finally {
     pendingRequests.delete(tokenHash);
   }
@@ -408,7 +520,7 @@ async function saveFileCache2(tokenHash, data) {
 }
 
 // scripts/utils/codex-client.ts
-import { readFile as readFile3, stat as stat3, writeFile as writeFile2, mkdir as mkdir2 } from "fs/promises";
+import { readFile as readFile4, stat as stat3, writeFile as writeFile2, mkdir as mkdir2 } from "fs/promises";
 import { execFile as execFile3 } from "child_process";
 import os2 from "os";
 import path2 from "path";
@@ -436,7 +548,7 @@ async function getCodexAuth() {
     if (cachedAuth && cachedAuth.mtime === fileStat.mtimeMs) {
       return cachedAuth.data;
     }
-    const raw = await readFile3(CODEX_AUTH_PATH, "utf-8");
+    const raw = await readFile4(CODEX_AUTH_PATH, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.tokens?.access_token;
     const accountId = json?.tokens?.account_id;
@@ -452,7 +564,7 @@ async function getCodexAuth() {
 }
 async function getModelFromConfig() {
   try {
-    const raw = await readFile3(CODEX_CONFIG_PATH, "utf-8");
+    const raw = await readFile4(CODEX_CONFIG_PATH, "utf-8");
     const match = raw.match(/^model\s*=\s*["']([^"']+)["']\s*(?:#.*)?$/m);
     return match ? match[1] : null;
   } catch {
@@ -469,7 +581,7 @@ async function getConfigMtime() {
 }
 async function getCachedModel(currentMtime) {
   try {
-    const raw = await readFile3(MODEL_CACHE_PATH, "utf-8");
+    const raw = await readFile4(MODEL_CACHE_PATH, "utf-8");
     const cache = JSON.parse(raw);
     if (cache.configMtime === currentMtime && cache.model) {
       debugLog("codex", "getCachedModel: cache hit", cache.model);
@@ -656,7 +768,7 @@ async function fetchFromCodexApi(auth, tokenHash) {
 }
 
 // scripts/utils/gemini-client.ts
-import { readFile as readFile4, writeFile as writeFile3, stat as stat4 } from "fs/promises";
+import { readFile as readFile5, writeFile as writeFile3, stat as stat4 } from "fs/promises";
 import { execFile as execFile4 } from "child_process";
 import os3 from "os";
 import path3 from "path";
@@ -744,7 +856,7 @@ async function getCredentialsFromFile2() {
     if (cachedCredentials && cachedCredentials.mtime === fileStat.mtimeMs) {
       return cachedCredentials.data;
     }
-    const raw = await readFile4(oauthPath, "utf-8");
+    const raw = await readFile5(oauthPath, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.access_token;
     if (!accessToken) {
@@ -835,7 +947,7 @@ async function saveCredentialsToFile(credentials, rawResponse) {
     const oauthPath = path3.join(getGeminiDir(), OAUTH_CREDS_FILE);
     let existingData = {};
     try {
-      const raw = await readFile4(oauthPath, "utf-8");
+      const raw = await readFile5(oauthPath, "utf-8");
       existingData = JSON.parse(raw);
     } catch {
     }
@@ -878,7 +990,7 @@ async function getGeminiSettings() {
     if (cachedSettings && cachedSettings.mtime === fileStat.mtimeMs) {
       return cachedSettings.data;
     }
-    const raw = await readFile4(settingsPath, "utf-8");
+    const raw = await readFile5(settingsPath, "utf-8");
     const json = JSON.parse(raw);
     const data = {
       cloudaicompanionProject: json?.cloudaicompanionProject,
@@ -1079,7 +1191,7 @@ async function fetchFromGeminiApi(credentials, projectId) {
 }
 
 // scripts/utils/antigravity-client.ts
-import { readFile as readFile5, stat as stat5 } from "fs/promises";
+import { readFile as readFile6, stat as stat5 } from "fs/promises";
 import os4 from "os";
 import path4 from "path";
 
@@ -1174,7 +1286,7 @@ async function getCredentialsFromFile3() {
     if (cachedCredentials2 && cachedCredentials2.mtime === fileStat.mtimeMs) {
       return cachedCredentials2.data;
     }
-    const raw = await readFile5(tokenPath, "utf-8");
+    const raw = await readFile6(tokenPath, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.token?.access_token;
     if (!accessToken) {
@@ -1315,7 +1427,7 @@ async function getAntigravitySettings() {
     if (cachedSettings2 && cachedSettings2.mtime === fileStat.mtimeMs) {
       return cachedSettings2.data;
     }
-    const raw = await readFile5(settingsPath, "utf-8");
+    const raw = await readFile6(settingsPath, "utf-8");
     const json = JSON.parse(raw);
     const data = {
       model: typeof json?.model === "string" ? json.model : void 0

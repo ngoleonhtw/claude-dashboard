@@ -5,6 +5,14 @@
 
 Comprehensive status line plugin for Claude Code — unified usage monitoring across Claude, Codex, Gemini, Antigravity, and z.ai CLIs, with context, rate limits, cost tracking, and a modular widget system.
 
+## claude-swap integration
+
+This fork integrates with [claude-swap](https://github.com/realiti4/claude-swap) (`cswap`) multi-account switching:
+
+- **`cswapAccount` widget** (preset char `w`, on by default in every preset) shows the active cswap account as `⇄ <slot>:<alias|email>`. For 60s after a switch it turns yellow and shows `⇄!` (or `⇄!a` when `cswap auto` made the switch). Renders nothing when cswap isn't installed.
+- **No stale numbers after a switch**: Claude Code's stdin rate limits still describe the previous account right after a swap, so for 60s after a detected switch the dashboard fetches from the API instead.
+- **No blank widgets mid-swap**: when the freshly swapped-in token is rejected (expired, mid-refresh) or `.credentials.json` is briefly unreadable, the dashboard falls back to cswap's own last-known-good usage measurement for the active account (`cache/usage.json`).
+
 ## Demo
 
 ![Demo](demo.gif)

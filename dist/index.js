@@ -1,21 +1,21 @@
 #!/usr/bin/env node
 
 // scripts/statusline.ts
-import { readFile as readFile10, stat as stat11 } from "fs/promises";
-import { join as join8 } from "path";
-import { homedir as homedir4 } from "os";
+import { readFile as readFile11, stat as stat11 } from "fs/promises";
+import { join as join9 } from "path";
+import { homedir as homedir5 } from "os";
 
 // scripts/types.ts
 var DISPLAY_PRESETS = {
   compact: [
-    ["model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"]
+    ["cswapAccount", "model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"]
   ],
   normal: [
-    ["model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"],
+    ["cswapAccount", "model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"],
     ["projectInfo", "sessionId", "sessionDuration", "burnRate", "todoProgress"]
   ],
   detailed: [
-    ["model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"],
+    ["cswapAccount", "model", "context", "cost", "rateLimit5h", "rateLimit7d", "rateLimit7dSonnet", "rateLimit7dFable", "zaiUsage"],
     ["projectInfo", "sessionName", "sessionId", "sessionDuration", "burnRate", "tokenSpeed", "depletionTime", "todoProgress"],
     ["configCounts", "toolActivity", "agentStatus", "cacheHit", "performance"],
     ["tokenBreakdown", "forecast", "budget", "todayCost"],
@@ -64,7 +64,8 @@ var PRESET_CHAR_MAP = {
   p: "peakHours",
   t: "tagStatus",
   "/": "slashCommand",
-  g: "agentMode"
+  g: "agentMode",
+  w: "cswapAccount"
 };
 function parsePreset(preset) {
   return preset.split("|").map(
@@ -576,15 +577,11 @@ async function getCredentialsFromFile() {
   }
 }
 
-// scripts/utils/hash.ts
-import { createHash } from "crypto";
-var HASH_LENGTH = 16;
-function hashToken(token) {
-  return createHash("sha256").update(token).digest("hex").substring(0, HASH_LENGTH);
-}
-
-// scripts/version.ts
-var VERSION = "1.32.0";
+// scripts/utils/cswap.ts
+import { readFile as readFile2 } from "fs/promises";
+import { existsSync } from "fs";
+import { join as join3 } from "path";
+import { homedir as homedir2 } from "os";
 
 // scripts/utils/debug.ts
 var DEBUG = process.env.DEBUG === "claude-dashboard" || process.env.DEBUG === "1" || process.env.DEBUG === "true";
@@ -600,8 +597,127 @@ function debugLog(context, message, error) {
   }
 }
 
+// scripts/utils/cswap.ts
+async function getCswapDataDir() {
+  const xdgBase = process.env.XDG_DATA_HOME || join3(homedir2(), ".local", "share");
+  const candidates = [join3(xdgBase, "claude-swap"), join3(homedir2(), ".claude-swap-backup")];
+  for (const dir of candidates) {
+    if (existsSync(join3(dir, "sequence.json")))
+      return dir;
+  }
+  return null;
+}
+async function readJson(path5) {
+  try {
+    return JSON.parse(await readFile2(path5, "utf-8"));
+  } catch (err) {
+    debugLog("cswap", `failed to read ${path5}`, err);
+    return null;
+  }
+}
+async function readSequence(dir) {
+  return readJson(join3(dir, "sequence.json"));
+}
+async function getLiveAccountEmail() {
+  const claudeJson = await readJson(
+    getClaudeJsonPath()
+  );
+  const email = claudeJson?.oauthAccount?.emailAddress;
+  return typeof email === "string" && email.length > 0 ? email : null;
+}
+function toAccount(slot, entry) {
+  return {
+    slot,
+    email: entry.email ?? "",
+    alias: entry.alias || null,
+    organizationName: entry.organizationName || null
+  };
+}
+async function getActiveCswapAccount() {
+  const dir = await getCswapDataDir();
+  if (!dir)
+    return null;
+  const sequence = await readSequence(dir);
+  if (!sequence?.accounts)
+    return null;
+  const liveEmail = await getLiveAccountEmail();
+  if (liveEmail) {
+    for (const [slot, entry2] of Object.entries(sequence.accounts)) {
+      if (entry2.email === liveEmail)
+        return toAccount(Number(slot), entry2);
+    }
+    return { slot: null, email: liveEmail, alias: null, organizationName: null };
+  }
+  const active = sequence.activeAccountNumber;
+  const entry = active !== void 0 ? sequence.accounts[String(active)] : void 0;
+  if (active === void 0 || !entry)
+    return null;
+  return toAccount(active, entry);
+}
+var USAGE_SCHEMA_VERSION = 2;
+function toWindow(w) {
+  if (!w || typeof w.pct !== "number")
+    return null;
+  return { utilization: w.pct, resets_at: null };
+}
+async function getCswapUsageFallback(email) {
+  const dir = await getCswapDataDir();
+  if (!dir)
+    return null;
+  const store = await readJson(join3(dir, "cache", "usage.json"));
+  if (store?.schemaVersion !== USAGE_SCHEMA_VERSION || !store.accounts)
+    return null;
+  const account = Object.values(store.accounts).find((a) => a.email === email);
+  const lastGood = account?.lastGood;
+  if (!lastGood || typeof account.fetchedAt !== "number")
+    return null;
+  const scoped = Array.isArray(lastGood.scoped) ? lastGood.scoped : [];
+  const scopedWindow = (name) => toWindow(scoped.find((s) => s.name === name));
+  return {
+    limits: {
+      five_hour: toWindow(lastGood.five_hour),
+      seven_day: toWindow(lastGood.seven_day),
+      seven_day_sonnet: scopedWindow("Sonnet"),
+      seven_day_fable: scopedWindow("Fable")
+    },
+    fetchedAtMs: account.fetchedAt * 1e3
+  };
+}
+var NO_SWITCH = { switched: false, viaAuto: false };
+async function getRecentSwitchInfo(windowSeconds) {
+  const dir = await getCswapDataDir();
+  if (!dir)
+    return NO_SWITCH;
+  const windowMs = windowSeconds * 1e3;
+  const autoState = await readJson(
+    join3(dir, "autoswitch_state.json")
+  );
+  if (typeof autoState?.lastSwitchAt === "number" && Date.now() - autoState.lastSwitchAt * 1e3 < windowMs) {
+    return { switched: true, viaAuto: true };
+  }
+  const sequence = await readSequence(dir);
+  const updatedAt = sequence?.lastUpdated ? Date.parse(sequence.lastUpdated) : NaN;
+  if (!Number.isNaN(updatedAt) && Date.now() - updatedAt < windowMs) {
+    return { switched: true, viaAuto: false };
+  }
+  return NO_SWITCH;
+}
+async function wasRecentSwitch(windowSeconds) {
+  return (await getRecentSwitchInfo(windowSeconds)).switched;
+}
+
+// scripts/utils/hash.ts
+import { createHash } from "crypto";
+var HASH_LENGTH = 16;
+function hashToken(token) {
+  return createHash("sha256").update(token).digest("hex").substring(0, HASH_LENGTH);
+}
+
+// scripts/version.ts
+var VERSION = "1.32.0";
+
 // scripts/utils/file-cache.ts
-import { readFile as readFile2, writeFile, mkdir, readdir, stat as stat2, unlink } from "fs/promises";
+import { readFile as readFile3, writeFile, mkdir, readdir, stat as stat2, unlink } from "fs/promises";
 import os from "os";
 import path from "path";
 var FILE_CACHE_DIR = path.join(os.homedir(), ".cache", "claude-dashboard");
@@ -622,7 +738,7 @@ function fileCachePath(name) {
 }
 async function loadFileCache(cacheFile, ttlSeconds) {
   try {
-    const raw = await readFile2(cacheFile, "utf-8");
+    const raw = await readFile3(cacheFile, "utf-8");
     const entry = JSON.parse(raw);
     if (typeof entry.timestamp !== "number")
       return null;
@@ -695,6 +811,21 @@ function isCacheValid(tokenHash, ttlSeconds) {
   const effectiveTtl = cache.isError ? NEGATIVE_CACHE_SECONDS : ttlSeconds;
   return ageSeconds < effectiveTtl;
 }
+async function loadCswapLastGood() {
+  try {
+    const account = await getActiveCswapAccount();
+    if (!account)
+      return null;
+    const fallback = await getCswapUsageFallback(account.email);
+    if (!fallback)
+      return null;
+    debugLog("api", `Using cswap last-good for ${account.email}`);
+    return fallback.limits;
+  } catch (err) {
+    debugLog("api", "cswap fallback failed", err);
+    return null;
+  }
+}
 async function fetchUsageLimits(ttlSeconds = 300) {
   const token = await getCredentials();
   if (!token) {
@@ -706,7 +837,7 @@ async function fetchUsageLimits(ttlSeconds = 300) {
       if (fileCache)
         return fileCache;
     }
-    return null;
+    return loadCswapLastGood();
   }
   const tokenHash = hashToken(token);
   lastTokenHash = tokenHash;
@@ -747,7 +878,7 @@ async function fetchUsageLimits(ttlSeconds = 300) {
     const staleFile = await loadFileCache2(tokenHash, STALE_FALLBACK_SECONDS);
     if (staleFile)
       return staleFile;
-    return null;
+    return loadCswapLastGood();
   } finally {
     pendingRequests.delete(tokenHash);
   }
@@ -896,6 +1027,28 @@ async function saveFileCache2(tokenHash, data) {
   await saveFileCache(getCacheFilePath(tokenHash), data);
 }
 
+// scripts/utils/rate-limits-source.ts
+var SWITCH_DISTRUST_SECONDS = 60;
+async function resolveRateLimits(stdinLimits, config) {
+  const ttl = config.cache.ttlSeconds;
+  if (stdinLimits && await wasRecentSwitch(SWITCH_DISTRUST_SECONDS)) {
+    debugLog("rate-limits", "recent cswap switch: distrusting stdin rate limits");
+    return fetchUsageLimits(ttl);
+  }
+  if (!stdinLimits) {
+    return fetchUsageLimits(ttl);
+  }
+  if (config.plan === "max") {
+    const apiLimits = await fetchUsageLimits(ttl);
+    return {
+      ...stdinLimits,
+      seven_day_sonnet: apiLimits?.seven_day_sonnet ?? null,
+      seven_day_fable: apiLimits?.seven_day_fable ?? null
+    };
+  }
+  return stdinLimits;
+}
+
 // locales/en.json
 var en_default = {
   model: {
@@ -1039,8 +1192,8 @@ function getTranslations(config) {
 }
 
 // scripts/widgets/model.ts
-import { readFile as readFile3, stat as stat3 } from "fs/promises";
-import { join as join3 } from "path";
+import { readFile as readFile4, stat as stat3 } from "fs/promises";
+import { join as join4 } from "path";
 
 // scripts/utils/formatters.ts
 function formatTokens(tokens) {
@@ -1212,7 +1365,7 @@ async function getModelSettings(modelId) {
   const defaultEffort = getDefaultEffort(modelId);
   const envEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL;
   const envOverride = isEffortLevel(envEffort) ? envEffort : void 0;
-  const settingsPath = join3(getClaudeConfigDir(), "settings.json");
+  const settingsPath = join4(getClaudeConfigDir(), "settings.json");
   try {
     const fileStat = await stat3(settingsPath);
     if (settingsCache && settingsCache.path === settingsPath && settingsCache.mtime === fileStat.mtimeMs) {
@@ -1226,7 +1379,7 @@ async function getModelSettings(modelId) {
         fastMode: settingsCache.fastMode
       };
     }
-    const content = await readFile3(settingsPath, "utf-8");
+    const content = await readFile4(settingsPath, "utf-8");
     const settings = JSON.parse(content);
     const rawEffort = settings.effortLevel;
     const rawModelSettings = settings.modelSettings;
@@ -1600,8 +1753,8 @@ var projectInfoWidget = {
 };
 
 // scripts/widgets/config-counts.ts
-import { readdir as readdir2, readFile as readFile4, stat as stat4 } from "fs/promises";
-import { join as join4 } from "path";
+import { readdir as readdir2, readFile as readFile5, stat as stat4 } from "fs/promises";
+import { join as join5 } from "path";
 var CONFIG_CACHE_TTL_MS = 3e4;
 var EMPTY_FS_COUNTS = { claudeMd: 0, agentsMd: 0, rules: 0, mcps: 0, hooks: 0 };
 var configCountsCache = null;
@@ -1626,30 +1779,30 @@ async function fileExists(path5) {
 }
 async function countClaudeMd(projectDir) {
   const [root, nested] = await Promise.all([
-    fileExists(join4(projectDir, "CLAUDE.md")),
-    fileExists(join4(projectDir, ".claude", "CLAUDE.md"))
+    fileExists(join5(projectDir, "CLAUDE.md")),
+    fileExists(join5(projectDir, ".claude", "CLAUDE.md"))
   ]);
   return (root ? 1 : 0) + (nested ? 1 : 0);
 }
 async function countAgentsMd(projectDir) {
   const [root, agentFiles] = await Promise.all([
-    fileExists(join4(projectDir, "AGENTS.md")),
-    countFiles(join4(projectDir, ".claude", "agents"), /\.md$/)
+    fileExists(join5(projectDir, "AGENTS.md")),
+    countFiles(join5(projectDir, ".claude", "agents"), /\.md$/)
   ]);
   return (root ? 1 : 0) + agentFiles;
 }
 async function countMcps(projectDir) {
   const homeDir = process.env.HOME || "";
   const mcpPaths = [
-    { path: join4(projectDir, ".claude", "mcp.json"), key: "mcpServers" },
+    { path: join5(projectDir, ".claude", "mcp.json"), key: "mcpServers" },
     // Global MCP config follows CLAUDE_CONFIG_DIR; the XDG path below does not.
     { path: getClaudeJsonPath(), key: "mcpServers" },
-    { path: join4(homeDir, ".config", "claude-code", "mcp.json"), key: "mcpServers" }
+    { path: join5(homeDir, ".config", "claude-code", "mcp.json"), key: "mcpServers" }
   ];
   const counts = await Promise.all(
     mcpPaths.map(async ({ path: path5, key }) => {
       try {
-        const content = await readFile4(path5, "utf-8");
+        const content = await readFile5(path5, "utf-8");
         const config = JSON.parse(content);
         return Object.keys(config[key] || {}).length;
       } catch {
@@ -1674,13 +1827,13 @@ var configCountsWidget = {
       const fsData2 = configCountsCache.data ?? EMPTY_FS_COUNTS;
       return { ...fsData2, addedDirs };
     }
-    const claudeDir = join4(currentDir, ".claude");
+    const claudeDir = join5(currentDir, ".claude");
     const [claudeMd, agentsMd, rules, mcps, hooks] = await Promise.all([
       countClaudeMd(currentDir),
       countAgentsMd(currentDir),
-      countFiles(join4(claudeDir, "rules")),
+      countFiles(join5(claudeDir, "rules")),
       countMcps(currentDir),
-      countFiles(join4(claudeDir, "hooks"))
+      countFiles(join5(claudeDir, "hooks"))
     ]);
     const fsData = claudeMd === 0 && agentsMd === 0 && rules === 0 && mcps === 0 && hooks === 0 ? null : { claudeMd, agentsMd, rules, mcps, hooks };
     configCountsCache = {
@@ -1719,10 +1872,10 @@ var configCountsWidget = {
 };
 
 // scripts/utils/session.ts
-import { readFile as readFile5, mkdir as mkdir2, open, readdir as readdir3, unlink as unlink2, stat as stat5 } from "fs/promises";
-import { join as join5 } from "path";
-import { homedir as homedir2 } from "os";
-var SESSION_DIR = join5(homedir2(), ".cache", "claude-dashboard", "sessions");
+import { readFile as readFile6, mkdir as mkdir2, open, readdir as readdir3, unlink as unlink2, stat as stat5 } from "fs/promises";
+import { join as join6 } from "path";
+import { homedir as homedir3 } from "os";
+var SESSION_DIR = join6(homedir3(), ".cache", "claude-dashboard", "sessions");
 var SESSION_MAX_AGE_SECONDS = 604800;
 var CLEANUP_INTERVAL_MS2 = 36e5;
 function isErrnoException(error, code) {
@@ -1752,9 +1905,9 @@ async function getSessionStartTime(sessionId) {
   }
 }
 async function getOrCreateSessionStartTimeImpl(safeSessionId) {
-  const sessionFile = join5(SESSION_DIR, `${safeSessionId}.json`);
+  const sessionFile = join6(SESSION_DIR, `${safeSessionId}.json`);
   try {
-    const content = await readFile5(sessionFile, "utf-8");
+    const content = await readFile6(sessionFile, "utf-8");
     const data = JSON.parse(content);
     if (typeof data.startTime !== "number") {
       debugLog("session", `Invalid session file format for ${safeSessionId}`);
@@ -1782,7 +1935,7 @@ async function getOrCreateSessionStartTimeImpl(safeSessionId) {
     } catch (writeError) {
       if (isErrnoException(writeError, "EEXIST")) {
         try {
-          const content = await readFile5(sessionFile, "utf-8");
+          const content = await readFile6(sessionFile, "utf-8");
           const data = JSON.parse(content);
           if (typeof data.startTime === "number") {
             sessionCache.set(safeSessionId, data.startTime);
@@ -1825,7 +1978,7 @@ async function cleanupExpiredSessions() {
       if (!file.endsWith(".json"))
         continue;
       try {
-        const filePath = join5(SESSION_DIR, file);
+        const filePath = join6(SESSION_DIR, file);
         const fileStat = await stat5(filePath);
         if (fileStat.mtimeMs < cutoffTime) {
           await unlink2(filePath);
@@ -2337,7 +2490,7 @@ var cacheHitWidget = {
 };
 
 // scripts/utils/codex-client.ts
-import { readFile as readFile6, stat as stat7, writeFile as writeFile2, mkdir as mkdir3 } from "fs/promises";
+import { readFile as readFile7, stat as stat7, writeFile as writeFile2, mkdir as mkdir3 } from "fs/promises";
 import { execFile as execFile4 } from "child_process";
 import os2 from "os";
 import path2 from "path";
@@ -2365,7 +2518,7 @@ async function getCodexAuth() {
     if (cachedAuth && cachedAuth.mtime === fileStat.mtimeMs) {
       return cachedAuth.data;
     }
-    const raw = await readFile6(CODEX_AUTH_PATH, "utf-8");
+    const raw = await readFile7(CODEX_AUTH_PATH, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.tokens?.access_token;
     const accountId = json?.tokens?.account_id;
@@ -2381,7 +2534,7 @@ async function getCodexAuth() {
 }
 async function getModelFromConfig() {
   try {
-    const raw = await readFile6(CODEX_CONFIG_PATH, "utf-8");
+    const raw = await readFile7(CODEX_CONFIG_PATH, "utf-8");
     const match = raw.match(/^model\s*=\s*["']([^"']+)["']\s*(?:#.*)?$/m);
     return match ? match[1] : null;
   } catch {
@@ -2398,7 +2551,7 @@ async function getConfigMtime() {
 }
 async function getCachedModel(currentMtime) {
   try {
-    const raw = await readFile6(MODEL_CACHE_PATH, "utf-8");
+    const raw = await readFile7(MODEL_CACHE_PATH, "utf-8");
     const cache = JSON.parse(raw);
     if (cache.configMtime === currentMtime && cache.model) {
       debugLog("codex", "getCachedModel: cache hit", cache.model);
@@ -2651,7 +2804,7 @@ var codexUsageWidget = {
 };
 
 // scripts/utils/gemini-client.ts
-import { readFile as readFile7, writeFile as writeFile3, stat as stat8 } from "fs/promises";
+import { readFile as readFile8, writeFile as writeFile3, stat as stat8 } from "fs/promises";
 import { execFile as execFile5 } from "child_process";
 import os3 from "os";
 import path3 from "path";
@@ -2739,7 +2892,7 @@ async function getCredentialsFromFile2() {
     if (cachedCredentials && cachedCredentials.mtime === fileStat.mtimeMs) {
       return cachedCredentials.data;
     }
-    const raw = await readFile7(oauthPath, "utf-8");
+    const raw = await readFile8(oauthPath, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.access_token;
     if (!accessToken) {
@@ -2830,7 +2983,7 @@ async function saveCredentialsToFile(credentials, rawResponse) {
     const oauthPath = path3.join(getGeminiDir(), OAUTH_CREDS_FILE);
     let existingData = {};
     try {
-      const raw = await readFile7(oauthPath, "utf-8");
+      const raw = await readFile8(oauthPath, "utf-8");
       existingData = JSON.parse(raw);
     } catch {
     }
@@ -2873,7 +3026,7 @@ async function getGeminiSettings() {
     if (cachedSettings && cachedSettings.mtime === fileStat.mtimeMs) {
       return cachedSettings.data;
     }
-    const raw = await readFile7(settingsPath, "utf-8");
+    const raw = await readFile8(settingsPath, "utf-8");
     const json = JSON.parse(raw);
     const data = {
       cloudaicompanionProject: json?.cloudaicompanionProject,
@@ -3166,7 +3319,7 @@ var geminiUsageAllWidget = {
 };
 
 // scripts/utils/antigravity-client.ts
-import { readFile as readFile8, stat as stat9 } from "fs/promises";
+import { readFile as readFile9, stat as stat9 } from "fs/promises";
 import os4 from "os";
 import path4 from "path";
 var API_TIMEOUT_MS4 = 5e3;
@@ -3218,7 +3371,7 @@ async function getCredentialsFromFile3() {
     if (cachedCredentials2 && cachedCredentials2.mtime === fileStat.mtimeMs) {
       return cachedCredentials2.data;
     }
-    const raw = await readFile8(tokenPath, "utf-8");
+    const raw = await readFile9(tokenPath, "utf-8");
     const json = JSON.parse(raw);
     const accessToken = json?.token?.access_token;
     if (!accessToken) {
@@ -3359,7 +3512,7 @@ async function getAntigravitySettings() {
     if (cachedSettings2 && cachedSettings2.mtime === fileStat.mtimeMs) {
       return cachedSettings2.data;
     }
-    const raw = await readFile8(settingsPath, "utf-8");
+    const raw = await readFile9(settingsPath, "utf-8");
     const json = JSON.parse(raw);
     const data = {
       model: typeof json?.model === "string" ? json.model : void 0
@@ -4029,11 +4182,11 @@ var forecastWidget = {
 };
 
 // scripts/utils/budget.ts
-import { readFile as readFile9, mkdir as mkdir4, writeFile as writeFile4 } from "fs/promises";
-import { join as join6 } from "path";
-import { homedir as homedir3 } from "os";
-var BUDGET_DIR = join6(homedir3(), ".cache", "claude-dashboard");
-var BUDGET_FILE = join6(BUDGET_DIR, "budget.json");
+import { readFile as readFile10, mkdir as mkdir4, writeFile as writeFile4 } from "fs/promises";
+import { join as join7 } from "path";
+import { homedir as homedir4 } from "os";
+var BUDGET_DIR = join7(homedir4(), ".cache", "claude-dashboard");
+var BUDGET_FILE = join7(BUDGET_DIR, "budget.json");
 var budgetCache = null;
 var dirEnsured = false;
 var pendingRecordDaily = null;
@@ -4047,7 +4200,7 @@ async function loadBudgetState() {
   }
   const fresh = { date: today, dailyTotal: 0, sessions: {} };
   try {
-    const content = await readFile9(BUDGET_FILE, "utf-8");
+    const content = await readFile10(BUDGET_FILE, "utf-8");
     const state = JSON.parse(content);
     if (state.date !== today || !Number.isFinite(state.dailyTotal) || !state.sessions || typeof state.sessions !== "object") {
       return fresh;
@@ -4262,7 +4415,7 @@ var todayCostWidget = {
 
 // scripts/utils/history-parser.ts
 import { open as open3, stat as stat10 } from "fs/promises";
-import { join as join7 } from "path";
+import { join as join8 } from "path";
 var CHUNK = 16 * 1024;
 function resolvePastedText(display, pastedContents) {
   if (!pastedContents)
@@ -4275,7 +4428,7 @@ function resolvePastedText(display, pastedContents) {
 var historyCache = null;
 async function getLastUserPrompt(sessionId) {
   try {
-    const historyPath = join7(getClaudeConfigDir(), "history.jsonl");
+    const historyPath = join8(getClaudeConfigDir(), "history.jsonl");
     const fileStat = await stat10(historyPath);
     if (historyCache && historyCache.path === historyPath && historyCache.fileSize === fileStat.size) {
       const cached = historyCache.results.get(sessionId);
@@ -4539,9 +4692,35 @@ var agentModeWidget = {
   }
 };
 
+// scripts/widgets/cswap-account.ts
+var SWITCH_FLASH_SECONDS = 60;
+var cswapAccountWidget = {
+  id: "cswapAccount",
+  name: "Claude Swap Account",
+  async getData(_ctx) {
+    const account = await getActiveCswapAccount();
+    if (!account)
+      return null;
+    const { switched, viaAuto } = await getRecentSwitchInfo(SWITCH_FLASH_SECONDS);
+    return {
+      label: account.alias ?? account.email.split("@")[0],
+      slot: account.slot,
+      switched,
+      viaAuto
+    };
+  },
+  render(data, _ctx) {
+    const marker = data.switched ? data.viaAuto ? "\u21C4!a" : "\u21C4!" : "\u21C4";
+    const label = data.slot !== null ? `${data.slot}:${data.label}` : data.label;
+    const theme = getTheme();
+    return colorize(`${marker} ${label}`, data.switched ? theme.yellow : theme.secondary);
+  }
+};
+
 // scripts/widgets/index.ts
 var widgetRegistry = /* @__PURE__ */ new Map([
   ["model", modelWidget],
+  ["cswapAccount", cswapAccountWidget],
   ["context", contextWidget],
   ["contextBar", contextBarWidget],
   ["contextPercentage", contextPercentageWidget],
@@ -4634,7 +4813,7 @@ async function formatOutput(ctx) {
 }
 
 // scripts/statusline.ts
-var CONFIG_PATH = join8(homedir4(), ".claude", "claude-dashboard.local.json");
+var CONFIG_PATH = join9(homedir5(), ".claude", "claude-dashboard.local.json");
 var configCache = null;
 async function readStdin() {
   try {
@@ -4655,7 +4834,7 @@ async function loadConfig() {
     if (configCache?.mtime === mtime) {
       return configCache.config;
     }
-    const content = await readFile10(CONFIG_PATH, "utf-8");
+    const content = await readFile11(CONFIG_PATH, "utf-8");
     const userConfig = JSON.parse(content);
     const config = {
       ...DEFAULT_CONFIG,
@@ -4703,20 +4882,7 @@ async function main() {
     console.log(colorize(ICON.warning, COLORS.yellow));
     return;
   }
-  const stdinLimits = parseStdinRateLimits(stdin);
-  let rateLimits;
-  if (!stdinLimits) {
-    rateLimits = await fetchUsageLimits(config.cache.ttlSeconds);
-  } else if (config.plan === "max") {
-    const apiLimits = await fetchUsageLimits(config.cache.ttlSeconds);
-    rateLimits = {
-      ...stdinLimits,
-      seven_day_sonnet: apiLimits?.seven_day_sonnet ?? null,
-      seven_day_fable: apiLimits?.seven_day_fable ?? null
-    };
-  } else {
-    rateLimits = stdinLimits;
-  }
+  const rateLimits = await resolveRateLimits(parseStdinRateLimits(stdin), config);
   const ctx = {
     stdin,
     config,

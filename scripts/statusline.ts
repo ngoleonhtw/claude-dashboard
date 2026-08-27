@@ -16,7 +16,7 @@ import type { StdinInput, Config, WidgetContext, UsageLimits } from './types.js'
 import { DEFAULT_CONFIG, parsePreset } from './types.js';
 import { COLORS, colorize, setTheme, setSeparatorStyle } from './utils/colors.js';
 import { ICON } from './utils/emoji.js';
-import { fetchUsageLimits } from './utils/api-client.js';
+import { resolveRateLimits } from './utils/rate-limits-source.js';
 import { getTranslations } from './utils/i18n.js';
 import { formatOutput } from './widgets/index.js';
 
@@ -137,24 +137,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Build rate limits: prefer stdin, fallback to API
-  const stdinLimits = parseStdinRateLimits(stdin);
-  let rateLimits: UsageLimits | null;
-
-  if (!stdinLimits) {
-    // Stdin rate_limits not yet available — full API fallback
-    rateLimits = await fetchUsageLimits(config.cache.ttlSeconds);
-  } else if (config.plan === 'max') {
-    // Hybrid: stdin for 5h/7d, API only for seven_day_sonnet + seven_day_fable
-    const apiLimits = await fetchUsageLimits(config.cache.ttlSeconds);
-    rateLimits = {
-      ...stdinLimits,
-      seven_day_sonnet: apiLimits?.seven_day_sonnet ?? null,
-      seven_day_fable: apiLimits?.seven_day_fable ?? null,
-    };
-  } else {
-    rateLimits = stdinLimits;
-  }
+  // Build rate limits: prefer stdin, fallback to API — except right after a
+  // cswap account switch, when stdin still describes the previous account
+  // (see rate-limits-source.ts).
+  const rateLimits = await resolveRateLimits(parseStdinRateLimits(stdin), config);
 
   // Create widget context
   const ctx: WidgetContext = {

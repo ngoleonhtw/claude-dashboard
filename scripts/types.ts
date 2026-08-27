@@ -144,7 +144,8 @@ export type WidgetId =
   | 'peakHours'
   | 'tagStatus'
   | 'slashCommand'
-  | 'agentMode';
+  | 'agentMode'
+  | 'cswapAccount';
 
 /**
  * Display mode for status line output
@@ -160,14 +161,14 @@ export type DisplayMode = 'compact' | 'normal' | 'detailed' | 'custom';
  */
 export const DISPLAY_PRESETS: Record<Exclude<DisplayMode, 'custom'>, WidgetId[][]> = {
   compact: [
-    ['model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
+    ['cswapAccount', 'model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
   ],
   normal: [
-    ['model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
+    ['cswapAccount', 'model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
     ['projectInfo', 'sessionId', 'sessionDuration', 'burnRate', 'todoProgress'],
   ],
   detailed: [
-    ['model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
+    ['cswapAccount', 'model', 'context', 'cost', 'rateLimit5h', 'rateLimit7d', 'rateLimit7dSonnet', 'rateLimit7dFable', 'zaiUsage'],
     ['projectInfo', 'sessionName', 'sessionId', 'sessionDuration', 'burnRate', 'tokenSpeed', 'depletionTime', 'todoProgress'],
     ['configCounts', 'toolActivity', 'agentStatus', 'cacheHit', 'performance'],
     ['tokenBreakdown', 'forecast', 'budget', 'todayCost'],
@@ -267,6 +268,7 @@ export const PRESET_CHAR_MAP: Record<string, WidgetId> = {
   t: 'tagStatus',
   '/': 'slashCommand',
   g: 'agentMode',
+  w: 'cswapAccount',
 };
 
 /**
@@ -470,6 +472,17 @@ export interface ConfigCountsData {
   mcps: number;
   hooks: number;
   addedDirs: number;
+}
+
+export interface CswapAccountData {
+  /** Display label: cswap alias, or the email localpart */
+  label: string;
+  /** cswap slot number, null when the live account isn't cswap-managed */
+  slot: number | null;
+  /** An account switch happened within the flash window */
+  switched: boolean;
+  /** That switch was made by `cswap auto` */
+  viaAuto: boolean;
 }
 
 export interface SessionDurationData {
@@ -870,7 +883,8 @@ export type WidgetData =
   | PeakHoursData
   | TagStatusData
   | SlashCommandData
-  | AgentModeData;
+  | AgentModeData
+  | CswapAccountData;
 
 /**
  * Transcript entry from JSONL file

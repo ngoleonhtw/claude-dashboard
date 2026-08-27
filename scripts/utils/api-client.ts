@@ -10,6 +10,7 @@
 import { execFile } from 'child_process';
 import { NEGATIVE_CACHE_SECONDS, type UsageLimits, type CacheEntry } from '../types.js';
 import { getCredentials } from './credentials.js';
+import { getActiveCswapAccount, getCswapUsageFallback } from './cswap.js';
 import { hashToken } from './hash.js';
 import { VERSION } from '../version.js';
 import { debugLog } from './debug.js';
@@ -63,6 +64,27 @@ function isCacheValid(tokenHash: string, ttlSeconds: number): boolean {
 }
 
 /**
+ * Last-resort fallback: cswap's last-known-good measurement for the active
+ * account. Covers the moments right after `cswap switch` when the swapped-in
+ * token is rejected (still expired, mid-refresh) or `.credentials.json` is
+ * briefly unreadable, and no file cache exists yet for the new token's hash.
+ * Never written to this client's caches — it is cswap's data, not the API's.
+ */
+async function loadCswapLastGood(): Promise<UsageLimits | null> {
+  try {
+    const account = await getActiveCswapAccount();
+    if (!account) return null;
+    const fallback = await getCswapUsageFallback(account.email);
+    if (!fallback) return null;
+    debugLog('api', `Using cswap last-good for ${account.email}`);
+    return fallback.limits;
+  } catch (err) {
+    debugLog('api', 'cswap fallback failed', err);
+    return null;
+  }
+}
+
+/**
  * Fetch usage limits from Anthropic API
  *
  * @param ttlSeconds - Cache TTL in seconds (default: 300)
@@ -81,7 +103,7 @@ export async function fetchUsageLimits(ttlSeconds: number = 300): Promise<UsageL
       const fileCache = await loadFileCache(lastTokenHash, STALE_FALLBACK_SECONDS);
       if (fileCache) return fileCache;
     }
-    return null;
+    return loadCswapLastGood();
   }
 
   const tokenHash = hashToken(token);
@@ -137,7 +159,7 @@ export async function fetchUsageLimits(ttlSeconds: number = 300): Promise<UsageL
     const staleFile = await loadFileCache(tokenHash, STALE_FALLBACK_SECONDS);
     if (staleFile) return staleFile;
 
-    return null;
+    return loadCswapLastGood();
   } finally {
     pendingRequests.delete(tokenHash);
   }
